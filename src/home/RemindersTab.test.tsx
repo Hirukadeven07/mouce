@@ -68,6 +68,22 @@ describe("RemindersTab", () => {
     expect(ipc.calendarClearDone).toHaveBeenCalled();
   });
 
+  it("starts over with another reminder when Change is pressed while a form is open", async () => {
+    const milk = reminder({ id: 3, title: "Buy milk", date: "2026-10-31", time: "10:00" });
+    vi.mocked(ipc.calendarReminders).mockResolvedValue([reminder({ id: 2 }), milk]);
+    vi.mocked(ipc.calendarSave).mockResolvedValue(milk);
+    const user = userEvent.setup();
+    render(<RemindersTab today={now} />);
+    await user.click(await screen.findByRole("button", { name: "Change “Submit the lab report”" }));
+    await user.click(screen.getByRole("button", { name: "Change “Buy milk”" }));
+    const form = screen.getByRole("form", { name: "Change reminder" });
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    expect(ipc.calendarSave).toHaveBeenCalledWith(
+      3,
+      expect.objectContaining({ title: "Buy milk", date: "2026-10-31", time: "10:00" }),
+    );
+  });
+
   it("reads a note into a reminder with a time to be reminded", async () => {
     vi.mocked(ipc.calendarUnderstand).mockResolvedValue({
       title: "Call mum",

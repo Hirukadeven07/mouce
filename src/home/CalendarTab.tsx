@@ -58,7 +58,9 @@ export function CalendarTab(props: { today: Date }) {
         </div>
       </div>
       {form ? (
+        // The form keeps what is typed in it, so another item (or day) needs a form of its own.
         <ItemForm
+          key={`${form.id}/${form.occurrence}`}
           kind="event"
           initial={form.values}
           id={form.id}

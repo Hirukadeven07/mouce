@@ -2,6 +2,11 @@
 
 What changed in each release of mouce. Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- Fixed: pressing **Change** on one event or reminder while another was open in the form saved
+  the first one's details over the second.
+
 ## 0.1.1
 
 mouce now tells you when a new version is out.
