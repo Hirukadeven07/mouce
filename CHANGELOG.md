@@ -10,6 +10,7 @@ What changed in each release of mouce. Versions follow [Semantic Versioning](htt
   series began.
 - Fixed: reminders no longer go missing when the PC was off for a while (if the event is still
   ahead, or is one of a repeating event's days), or when a snooze runs past the next one.
+- Fixed: changing only the title of a reminder no longer skips its current day or ends a snooze.
 
 ## 0.1.1
 
