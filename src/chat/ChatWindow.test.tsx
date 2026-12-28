@@ -228,6 +228,17 @@ describe("ChatWindow", () => {
     expect(screen.queryByText("hi", { selector: ".bubble-text" })).not.toBeInTheDocument();
   });
 
+  it("a failed question goes back above what was typed while waiting", async () => {
+    let fail: (e: string) => void = () => {};
+    vi.mocked(ipc.chatSend).mockImplementation(() => new Promise((_, reject) => (fail = reject)));
+    render(<ChatWindow />);
+    const input = screen.getByRole("textbox", { name: "Message" });
+    await userEvent.type(input, "hi{Enter}");
+    await userEvent.type(input, "and another thing");
+    await act(async () => fail("Ollama isn't running"));
+    expect(input).toHaveValue("hi\nand another thing");
+  });
+
   it("says when the local AI answered instead of the online one", async () => {
     vi.mocked(ipc.getSettings).mockResolvedValue({
       ...baseSettings,
@@ -338,6 +349,17 @@ describe("ChatWindow", () => {
       expect(ipc.chatSend).toHaveBeenCalledWith("remind me what this is", true, false, expect.any(Function));
       expect(ipc.calendarUnderstand).not.toHaveBeenCalled();
     });
+  });
+
+  it("New chat clears a reminder being made, even with nothing asked yet", async () => {
+    vi.mocked(ipc.calendarUnderstand).mockRejectedValue("no AI");
+    render(<ChatWindow />);
+    await userEvent.type(screen.getByRole("textbox", { name: "Message" }), "remind me to call mum{Enter}");
+    await screen.findByRole("form", { name: "New reminder" });
+    await userEvent.click(screen.getByRole("button", { name: "New chat" }));
+    expect(screen.queryByRole("form", { name: "New reminder" })).not.toBeInTheDocument();
+    expect(screen.getByText("Ask me anything")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New chat" })).toBeDisabled();
   });
 
   it("New chat clears the conversation", async () => {
