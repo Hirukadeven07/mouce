@@ -233,7 +233,8 @@ export function ChatView(props: {
     } catch (e) {
       if (!mounted.current) return;
       setError(errorText(e));
-      setDraft(text);
+      // The box stays open while waiting, so there may be something new in it.
+      setDraft((typed) => (typed.trim() ? [text, typed].filter(Boolean).join("\n") : text));
       setLook(withScreen);
     }
     // A circled area comes back if its question failed; otherwise it has been used.
@@ -257,6 +258,7 @@ export function ChatView(props: {
       await chatClear();
       setTurns([]);
       setNotes({});
+      setPlan(null);
       setError(null);
     } catch (e) {
       setError(errorText(e));
@@ -303,7 +305,7 @@ export function ChatView(props: {
             aria-label="New chat"
             title="New chat"
             onClick={() => void newChat()}
-            disabled={busy || turns.length === 0}
+            disabled={busy || (turns.length === 0 && plan === null)}
           >
             <Icon name="compose" size={17} />
           </button>

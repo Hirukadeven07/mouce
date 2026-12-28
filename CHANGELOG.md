@@ -2,6 +2,20 @@
 
 What changed in each release of mouce. Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- Fixed: pressing **Change** on one event or reminder while another was open in the form saved
+  the first one's details over the second.
+- Fixed: the reminder card for a repeating event names the day it is about, not the day the
+  series began.
+- Fixed: reminders no longer go missing when the PC was off for a while (if the event is still
+  ahead, or is one of a repeating event's days), or when a snooze runs past the next one.
+- Fixed: changing only the title of a reminder no longer skips its current day or ends a snooze.
+- Fixed: when a question fails, what you typed while waiting is kept.
+- Fixed: **New chat** also clears a reminder or event being made in the chat.
+- Fixed: an empty answer from the AI is reported, instead of staying in the chat as a blank
+  bubble that could make later questions fail.
+
 ## 0.1.1
 
 mouce now tells you when a new version is out.

@@ -233,6 +233,25 @@ describe("CalendarTab", () => {
     expect(ipc.calendarSave).toHaveBeenCalledWith(4, expect.objectContaining({ title: "Doctor" }));
   });
 
+  it("starts over with another event when Change is pressed while a form is open", async () => {
+    vi.mocked(ipc.calendarBetween).mockResolvedValue([
+      item({ id: 4 }),
+      item({ id: 5, title: "Team lunch", time: "12:30", end_time: "13:30" }),
+    ]);
+    vi.mocked(ipc.calendarSave).mockResolvedValue(item({ id: 5, title: "Team lunch" }));
+    const user = userEvent.setup();
+    render(<CalendarTab today={now} />);
+    await user.click(await screen.findByRole("button", { name: "Change “Dentist”" }));
+    await user.click(screen.getByRole("button", { name: "Change “Team lunch”" }));
+    const form = screen.getByRole("form", { name: "Change event" });
+    expect(within(form).getByLabelText("What")).toHaveValue("Team lunch");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    expect(ipc.calendarSave).toHaveBeenCalledWith(
+      5,
+      expect.objectContaining({ title: "Team lunch", time: "12:30", end_time: "13:30" }),
+    );
+  });
+
   it("asks once more before deleting", async () => {
     vi.mocked(ipc.calendarBetween).mockResolvedValue([item({ id: 5 })]);
     vi.mocked(ipc.calendarDelete).mockResolvedValue();

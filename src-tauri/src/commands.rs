@@ -513,6 +513,15 @@ where
         }
     };
 
+    // A blank answer is no answer. Kept, it would go with every later question, and
+    // Anthropic refuses a message with no text.
+    let outcome = outcome.map(|result| match result {
+        Ok((text, _)) if text.trim().is_empty() => {
+            Err("The AI sent back an empty answer. Try asking again.".to_string())
+        }
+        other => other,
+    });
+
     let reply = {
         let mut chat = lock_chat(state);
         match outcome {
@@ -1688,6 +1697,19 @@ mod tests {
         assert!(err.contains("500"), "{err}");
         assert!(lock_chat(&st).turns().is_empty());
         assert!(!st.chat_active.load(Ordering::SeqCst), "released after an error");
+    }
+
+    #[tokio::test]
+    async fn a_blank_answer_is_an_error_and_leaves_nothing_in_the_chat() {
+        let server = MockServer::start().await;
+        let body = ndjson_reply(" ");
+        mount_chat(&server, ResponseTemplate::new(200).set_body_string(body)).await;
+        let (_d, st) = state_for(&server);
+        circle_something(&st);
+        let err = chat_send_impl(&st, "hi", no_look(), &mut |_| {}).await.unwrap_err();
+        assert!(err.contains("empty answer"), "{err}");
+        assert!(lock_chat(&st).turns().is_empty(), "or every later request carries a blank turn");
+        assert!(st.circled.lock().unwrap().is_some(), "still waiting to be asked about");
     }
 
     #[tokio::test]

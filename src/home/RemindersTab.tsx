@@ -18,7 +18,15 @@ export function RemindersTab(props: { today: Date }) {
     <div className="reminders">
       <section className="card" aria-label="Reminders">
         {form ? (
-          <ItemForm kind="reminder" initial={form.values} id={form.id} hint={form.hint} onDone={() => setForm(null)} />
+          // The form keeps what is typed in it, so another reminder needs a form of its own.
+          <ItemForm
+            key={form.id}
+            kind="reminder"
+            initial={form.values}
+            id={form.id}
+            hint={form.hint}
+            onDone={() => setForm(null)}
+          />
         ) : (
           <QuickAdd kind="reminder" now={today} onDraft={(d) => setForm({ values: d.values, id: null, hint: d.hint })} />
         )}

@@ -181,6 +181,32 @@ pub fn next_on_or_after(start: Day, repeat: Option<Repeat>, day: Day) -> Option<
     })
 }
 
+/// The last day on or before `day` that the series starting on `start` falls on, or `None`
+/// when it starts after `day`.
+pub fn last_on_or_before(start: Day, repeat: Option<Repeat>, day: Day) -> Option<Day> {
+    let start = first_day(start, repeat);
+    if day < start {
+        return None;
+    }
+    let gap = day.number() - start.number();
+    Some(match repeat {
+        None => start,
+        Some(Repeat::Daily) => day,
+        Some(Repeat::Weekly) => start.add_days(gap / 7 * 7),
+        Some(Repeat::Weekdays) => day.add_days(-(i64::from(day.weekday()) - 4).max(0)),
+        Some(Repeat::Monthly | Repeat::Yearly) => {
+            let step = if repeat == Some(Repeat::Monthly) { 1 } else { 12 };
+            let n = start.months_until(day) / step;
+            let candidate = start.add_months(n * step);
+            if candidate <= day {
+                candidate
+            } else {
+                start.add_months((n - 1) * step)
+            }
+        }
+    })
+}
+
 /// Every day from `from` to `to` (both included) that the series falls on, at most `limit`.
 pub fn days_between(
     start: Day,
@@ -254,6 +280,27 @@ mod tests {
 
     fn d(s: &str) -> Day {
         Day::parse(s).unwrap()
+    }
+
+    #[test]
+    fn the_last_day_of_a_series_is_the_one_before_its_next() {
+        let all =
+            [Repeat::Daily, Repeat::Weekdays, Repeat::Weekly, Repeat::Monthly, Repeat::Yearly];
+        // A Saturday, a 31st and a 29 February are the awkward starts.
+        for start in ["2026-10-29", "2026-10-31", "2024-02-29"].map(d) {
+            for repeat in all.map(Some) {
+                let mut last = None;
+                for n in -3..800 {
+                    let day = start.add_days(n);
+                    if next_on_or_after(start, repeat, day) == Some(day) {
+                        last = Some(day);
+                    }
+                    assert_eq!(last_on_or_before(start, repeat, day), last, "{repeat:?} {day}");
+                }
+            }
+            assert_eq!(last_on_or_before(start, None, start.add_days(9)), Some(start));
+            assert_eq!(last_on_or_before(start, None, start.add_days(-1)), None);
+        }
     }
 
     #[test]

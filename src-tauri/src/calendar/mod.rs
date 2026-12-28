@@ -243,9 +243,54 @@ impl Saved {
         }
     }
 
+    /// The latest day of a repeating event that has reminded by `now`, and when it did.
+    fn last_reminded(&self, now: i64) -> Option<(Day, i64)> {
+        let (start, before) = (self.start()?, self.remind_before?);
+        // A day can remind up to `before` minutes ahead of itself.
+        let from = date::local_day(now)?.0.add_days(i64::from(before / (24 * 60)) + 1);
+        let earlier = |d: &Day| date::last_on_or_before(start, self.repeat, d.add_days(-1));
+        std::iter::successors(date::last_on_or_before(start, self.repeat, from), earlier)
+            .filter(|day| !self.skips.contains(day))
+            .filter_map(|day| Some((day, alert_for(day, self.time.as_deref(), before)?)))
+            .find(|(_, at)| *at <= now)
+    }
+
+    /// What to show for this row, due at `now`: a repeating event on the day it is reminding
+    /// about. `None` when it is more than `stale_ms` late and no help any more.
+    fn due(&self, now: i64, stale_ms: i64) -> Option<Item> {
+        let mut at = self.alert_at?;
+        let mut item = self.item();
+        if self.kind == Kind::Event && self.repeat.is_some() {
+            // Days may have gone by unseen since `alert_at`; the latest is the one that counts.
+            if let Some((day, reminded)) = self.last_reminded(now) {
+                item = self.on(day.to_string());
+                at = at.max(reminded);
+            }
+        }
+        (now - at <= stale_ms || is_ahead(&item, now)).then_some(item)
+    }
+
+    /// Whether `input` would remind at the same times as this row does.
+    fn same_times(&self, input: &Input) -> bool {
+        self.kind == input.kind
+            && self.date == input.date
+            && self.time == input.time
+            && self.repeat == input.repeat
+            && self.remind_before == input.remind_before
+    }
+
     fn item(&self) -> Item {
         self.on(self.current.clone().unwrap_or_else(|| self.date.clone()))
     }
+}
+
+/// Whether event `item` is still to come at `now`; an all-day one is until its day is over.
+fn is_ahead(item: &Item, now: i64) -> bool {
+    let starts = Day::parse(&item.date).and_then(|day| match item.time.as_deref() {
+        Some(t) => date::local_ms(day, date::minutes(t)?),
+        None => date::local_ms(day.add_days(1), 0),
+    });
+    item.kind == Kind::Event && starts.is_some_and(|at| at > now)
 }
 
 const COLUMNS: &str =
@@ -399,7 +444,8 @@ fn add_on(conn: &Connection, input: &Input, now: i64) -> Result<Item, StoreError
 }
 
 /// Changes event or reminder `id` (already `check`ed) at `now`. A new reminder time means
-/// it will remind again. Returns `None` when there is no such item.
+/// it will remind again; anything else, like a new title, leaves when it reminds alone.
+/// Returns `None` when there is no such item.
 pub fn update(
     store: &AppStore,
     id: i64,
@@ -407,10 +453,17 @@ pub fn update(
     now: i64,
 ) -> Result<Option<Item>, StoreError> {
     let conn = store.connection();
-    // Days left out of a series stay left out when the series changes.
-    let skips = get_saved(&conn, id)?.map(|s| s.skips).unwrap_or_default();
-    let (current, alert_at) = first_reminder(input, now, &skips);
-    let changed = conn.execute(
+    let Some(saved) = get_saved(&conn, id)? else { return Ok(None) };
+    let (current, alert_at) = if saved.same_times(input) {
+        (saved.current, saved.alert_at)
+    } else if input.repeat.is_some() {
+        // Days left out of a series stay left out when the series changes.
+        first_reminder(input, now, &saved.skips)
+    } else {
+        conn.execute("DELETE FROM calendar_skips WHERE item_id = ?1", params![id])?;
+        first_reminder(input, now, &[])
+    };
+    conn.execute(
         "UPDATE calendar_items SET
             alerted = CASE WHEN alert_at IS ?8 THEN alerted ELSE 0 END,
             kind = ?1, title = ?2, date = ?3, time = ?4, remind_before = ?5, repeat = ?6,
@@ -429,9 +482,6 @@ pub fn update(
             id
         ],
     )?;
-    if changed == 0 {
-        return Ok(None);
-    }
     Ok(get_saved(&conn, id)?.map(|s| s.item()))
 }
 
@@ -443,7 +493,8 @@ pub fn delete(store: &AppStore, id: i64) -> Result<(), StoreError> {
 }
 
 /// Leaves day `date` out of repeating event `id` ("just this day") at `now`; if that was
-/// the day it was going to remind about next, it reminds about the one after instead.
+/// the day it was going to remind about next, it reminds about the one after instead. A
+/// snooze about another day stays.
 /// Returns `None` when there is no such repeating event.
 pub fn skip_day(
     store: &AppStore,
@@ -462,7 +513,11 @@ fn skip_on(conn: &Connection, id: i64, date: &str, now: i64) -> Result<Option<It
         "INSERT OR IGNORE INTO calendar_skips (item_id, date) VALUES (?1, ?2)",
         params![id, day.to_string()],
     )?;
+    let next_about = saved.alert_at.and_then(|at| saved.last_reminded(at)).map(|(d, _)| d);
     saved.skips.push(day);
+    if next_about != Some(day) {
+        return Ok(Some(saved.item()));
+    }
     if let (Some(start), Some(before)) = (saved.start(), saved.remind_before) {
         let time = saved.time.as_deref();
         let next = reminders_from(start, saved.repeat, time, before, now, &saved.skips).next();
@@ -583,16 +638,19 @@ pub fn reminders(store: &AppStore) -> Result<Vec<Item>, StoreError> {
     Ok(items)
 }
 
-/// Moves each repeating reminder that has already reminded on to its latest time that has
-/// come, so it reminds again: tomorrow's medicine is due even if today's was not ticked off.
+/// Moves each repeating reminder on to its latest time that has come, so it reminds again:
+/// tomorrow's medicine is due even if today's was not ticked off, or is snoozed.
 fn roll_reminders(conn: &Connection, now: i64) -> Result<(), StoreError> {
     let sql = format!(
         "SELECT {COLUMNS} FROM calendar_items
-         WHERE kind = 'reminder' AND repeat IS NOT NULL AND alerted = 1 AND done = 0"
+         WHERE kind = 'reminder' AND repeat IS NOT NULL AND done = 0"
     );
     for row in query(conn, &sql, [])? {
-        let (Some(start), Some(since)) = (row.start(), row.alert_at) else { continue };
-        if let Some((day, at)) = latest_due(start, row.repeat, row.time.as_deref(), since, now) {
+        let time = row.time.as_deref();
+        // Counted from the day it is about: a snooze moves `alert_at` past the next one.
+        let since = row.current_day().and_then(|d| alert_for(d, time, 0));
+        let (Some(start), Some(since)) = (row.start(), since) else { continue };
+        if let Some((day, at)) = latest_due(start, row.repeat, time, since, now) {
             conn.execute(
                 "UPDATE calendar_items SET current = ?1, alert_at = ?2, alerted = 0 WHERE id = ?3",
                 params![day.to_string(), at, row.id],
@@ -604,8 +662,8 @@ fn roll_reminders(conn: &Connection, now: i64) -> Result<(), StoreError> {
 
 /// Takes the events and reminders whose time to remind has come (`alert_at <= now`), so
 /// each reminds once; a repeating event is set to remind before its next day. Ones more
-/// than `stale_ms` late (mouce was not running) are taken quietly and not returned: a
-/// reminder for yesterday's meeting is no help.
+/// than `stale_ms` late (mouce was not running) are taken quietly and not returned, unless
+/// the event is still ahead: a reminder for yesterday's meeting is no help.
 pub fn take_due(store: &AppStore, now: i64, stale_ms: i64) -> Result<Vec<Item>, StoreError> {
     let mut conn = store.connection();
     let tx = conn.transaction()?;
@@ -635,17 +693,19 @@ pub fn take_due(store: &AppStore, now: i64, stale_ms: i64) -> Result<Vec<Item>, 
         };
     }
     tx.commit()?;
-    Ok(due
-        .iter()
-        .filter(|row| row.alert_at.is_some_and(|at| now - at <= stale_ms))
-        .map(Saved::item)
-        .collect())
+    Ok(due.iter().filter_map(|row| row.due(now, stale_ms)).collect())
 }
 
-/// Reminds about `id` again at `at` (Unix milliseconds).
+/// Reminds about `id` again at `at` (Unix milliseconds). A repeating event is already set to
+/// remind before its next day; when that comes first, it reminds then instead.
 pub fn snooze(store: &AppStore, id: i64, at: i64) -> Result<(), StoreError> {
     store.connection().execute(
-        "UPDATE calendar_items SET alert_at = ?1, alerted = 0 WHERE id = ?2",
+        "UPDATE calendar_items SET
+            alert_at = CASE
+                WHEN kind = 'event' AND repeat IS NOT NULL AND alerted = 0 AND alert_at < ?1
+                THEN alert_at ELSE ?1 END,
+            alerted = 0
+         WHERE id = ?2",
         params![at, id],
     )?;
     Ok(())
@@ -999,6 +1059,85 @@ mod tests {
         assert_eq!(take_due(&s, at("2026-11-01", "08:50"), MIN).unwrap().len(), 1);
     }
 
+    /// Half a day, as `alerts` uses.
+    const STALE: i64 = 12 * 60 * MIN;
+
+    /// A stand-up at 9:00 every day from Thursday 29 October, reminding 10 minutes before.
+    fn stand_up() -> Input {
+        Input {
+            remind_before: Some(10),
+            repeat: Some(Repeat::Daily),
+            ..event("Stand-up", "2026-10-29", Some("09:00"))
+        }
+    }
+
+    fn dates(items: Vec<Item>) -> Vec<String> {
+        items.into_iter().map(|i| i.date).collect()
+    }
+
+    #[test]
+    fn a_repeating_event_reminds_about_the_day_it_is_on() {
+        let (_d, s) = store();
+        let saved = add(&s, &stand_up(), early()).unwrap();
+        take_due(&s, at("2026-10-29", "08:50"), STALE).unwrap();
+        let second = take_due(&s, at("2026-10-30", "08:50"), STALE).unwrap();
+        assert_eq!(second[0].start_date, "2026-10-29");
+        assert_eq!(dates(second), ["2026-10-30"]);
+        // Snoozed past its start, it is still about the same day.
+        snooze(&s, saved.id, at("2026-10-30", "09:00")).unwrap();
+        assert_eq!(dates(take_due(&s, at("2026-10-30", "09:00"), STALE).unwrap()), ["2026-10-30"]);
+        // A reminder a day ahead is about tomorrow.
+        let ahead = Input { remind_before: Some(24 * 60), ..stand_up() };
+        update(&s, saved.id, &ahead, at("2026-10-30", "12:00")).unwrap();
+        assert_eq!(dates(take_due(&s, at("2026-10-31", "09:00"), STALE).unwrap()), ["2026-11-01"]);
+    }
+
+    #[test]
+    fn a_repeating_event_reminds_today_after_days_with_mouce_off() {
+        let (_d, s) = store();
+        add(&s, &stand_up(), early()).unwrap();
+        // Three days were missed; today's reminder came five minutes ago.
+        assert_eq!(dates(take_due(&s, at("2026-11-01", "08:55"), STALE).unwrap()), ["2026-11-01"]);
+        assert!(take_due(&s, at("2026-11-01", "08:56"), STALE).unwrap().is_empty(), "once");
+        // Yesterday's, long over, is not brought up.
+        assert!(take_due(&s, at("2026-11-04", "08:00"), STALE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_late_reminder_still_comes_while_the_event_is_ahead() {
+        let (_d, s) = store();
+        let a_day_ahead = |i: Input| Input { remind_before: Some(24 * 60), ..i };
+        add(&s, &a_day_ahead(event("Flight", "2026-10-30", Some("11:00"))), early()).unwrap();
+        add(&s, &a_day_ahead(event("Birthday", "2026-10-30", None)), early()).unwrap();
+        add(&s, &a_day_ahead(event("Over", "2026-10-30", Some("07:00"))), early()).unwrap();
+        // Off since Wednesday, and on again on the morning of the 30th.
+        let due = take_due(&s, at("2026-10-30", "09:30"), STALE).unwrap();
+        assert_eq!(titles(due), ["Birthday", "Flight"]);
+    }
+
+    #[test]
+    fn snoozing_a_repeating_event_keeps_its_next_reminder() {
+        let (_d, s) = store();
+        let saved = add(&s, &stand_up(), early()).unwrap();
+        take_due(&s, at("2026-10-29", "08:50"), STALE).unwrap();
+        // "Tomorrow" is 9:00, after tomorrow's own reminder.
+        snooze(&s, saved.id, at("2026-10-30", "09:00")).unwrap();
+        assert_eq!(dates(take_due(&s, at("2026-10-30", "08:50"), STALE).unwrap()), ["2026-10-30"]);
+    }
+
+    #[test]
+    fn a_snoozed_repeating_reminder_gives_way_to_its_next_time() {
+        let (_d, s) = store();
+        let daily =
+            Input { repeat: Some(Repeat::Daily), ..reminder("Medicine", "2026-10-30", "08:00") };
+        let saved = add(&s, &daily, early()).unwrap();
+        take_due(&s, at("2026-10-30", "08:00"), STALE).unwrap();
+        snooze(&s, saved.id, at("2026-10-31", "09:00")).unwrap();
+        assert!(take_due(&s, at("2026-10-31", "07:59"), STALE).unwrap().is_empty());
+        assert_eq!(dates(take_due(&s, at("2026-10-31", "08:00"), STALE).unwrap()), ["2026-10-31"]);
+        assert!(take_due(&s, at("2026-10-31", "09:00"), STALE).unwrap().is_empty(), "only once");
+    }
+
     #[test]
     fn a_repeating_reminder_moves_on_when_done_and_when_its_next_time_comes() {
         let (_d, s) = store();
@@ -1100,6 +1239,58 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM calendar_skips", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_new_title_leaves_when_it_reminds_alone() {
+        let (_d, s) = store();
+        // A repeating reminder that is overdue stays overdue.
+        let daily =
+            Input { repeat: Some(Repeat::Daily), ..reminder("Medicin", "2026-10-30", "09:00") };
+        let saved = add(&s, &daily, early()).unwrap();
+        take_due(&s, at("2026-10-30", "09:00"), STALE).unwrap();
+        let noon = at("2026-10-30", "12:00");
+        let fixed = Input { title: "Medicine".into(), ..daily };
+        let changed = update(&s, saved.id, &fixed, noon).unwrap().unwrap();
+        assert_eq!((changed.title.as_str(), changed.date.as_str()), ("Medicine", "2026-10-30"));
+        assert!(take_due(&s, noon, STALE).unwrap().is_empty(), "it has already reminded");
+
+        // A snoozed one still reminds when the snooze ends, not at once.
+        let once = reminder("Cal", "2026-10-30", "12:00");
+        let saved = add(&s, &once, early()).unwrap();
+        take_due(&s, noon, STALE).unwrap();
+        snooze(&s, saved.id, noon + 60 * MIN).unwrap();
+        let fixed = Input { title: "Call".into(), ..once };
+        update(&s, saved.id, &fixed, noon + MIN).unwrap();
+        assert!(take_due(&s, noon + 2 * MIN, STALE).unwrap().is_empty());
+        assert_eq!(titles(take_due(&s, noon + 60 * MIN, STALE).unwrap()), ["Call"]);
+    }
+
+    #[test]
+    fn a_series_made_into_one_event_forgets_its_left_out_days() {
+        let (_d, s) = store();
+        let saved = add(&s, &stand_up(), early()).unwrap();
+        skip_day(&s, saved.id, "2026-10-29", early()).unwrap();
+        let once = Input { repeat: None, ..stand_up() };
+        let changed = update(&s, saved.id, &once, early()).unwrap().unwrap();
+        assert_eq!(changed.alert_at, Some(at("2026-10-29", "08:50")));
+        // Made to repeat again, it has every day.
+        update(&s, saved.id, &stand_up(), early()).unwrap();
+        assert_eq!(between(&s, "2026-10-29", "2026-10-29").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn leaving_out_another_day_keeps_a_snooze() {
+        let (_d, s) = store();
+        let saved = add(&s, &stand_up(), early()).unwrap();
+        take_due(&s, at("2026-10-29", "08:50"), STALE).unwrap();
+        let nine = at("2026-10-29", "09:00");
+        snooze(&s, saved.id, nine).unwrap();
+        let skipped = skip_day(&s, saved.id, "2026-11-05", nine - MIN).unwrap().unwrap();
+        assert_eq!(skipped.alert_at, Some(nine));
+        // Leaving out the snoozed day itself ends the snooze.
+        let skipped = skip_day(&s, saved.id, "2026-10-29", nine - MIN).unwrap().unwrap();
+        assert_eq!(skipped.alert_at, Some(at("2026-10-30", "08:50")));
     }
 
     #[test]
